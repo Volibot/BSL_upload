@@ -1016,9 +1016,9 @@
 
     <div class="info-note" style="margin-top:1rem;">
       <span class="note-icon">ℹ️</span>
-      <span>Resumes are parsed directly in your browser — supports all formats
-      including scanned PDFs and image resumes. Review and edit any field before submitting.
-      Client Portal upload runs automatically in the background.</span>
+      <span><strong>Parsing Support:</strong> ✓ PDF, DOCX, TXT (full extraction) · ⚠️ Old .doc files (partial - name only).
+      <br><strong>Tip:</strong> For complete parsing of .doc files, convert to <strong>.docx</strong> or <strong>PDF</strong> first
+      (File → Save As → choose format). Scanned PDFs and image resumes are fully supported with OCR.</span>
     </div>
   </div>
 
@@ -1305,6 +1305,50 @@
     }
   }
 
+  // ── Attempt to extract text from old .doc using alternative methods ────
+  async function _tryDocTextExtraction(file) {
+    try {
+      const text = await file.text();
+      // Old .doc files contain RTF-like content mixed with binary
+      // Extract readable text segments including emails and phones
+
+      // More aggressive pattern - match longer sequences including special chars for emails/phones
+      const matches = text.match(/[\x20-\x7E -ɏऀ-ॿ]{3,}/g);
+      if (matches && matches.length > 0) {
+        // Join all matches and clean up
+        let extracted = matches.join(" ").replace(/\s+/g, " ").trim();
+
+        // Clean up common .doc binary artifacts
+        extracted = extracted.replace(/[^\x20-\x7E -ɏऀ-ॿ\n]/g, " ");
+        extracted = extracted.replace(/\s+/g, " ").trim();
+
+        // Lower threshold - even partial text is useful for AI extraction
+        if (extracted.length > 30) {
+          console.info(`📄 Extracted ${extracted.length} chars from .doc (binary parsing)`);
+          console.info(`📄 Sample: ${extracted.substring(0, 200)}...`);
+          return extracted;
+        }
+      }
+
+      // If standard extraction failed, try a more aggressive approach
+      // Split by null bytes and extract text chunks
+      const chunks = text.split(/\x00+/);
+      const readable = chunks
+        .map(chunk => chunk.replace(/[^\x20-\x7E -ɏऀ-ॿ]/g, " ").trim())
+        .filter(chunk => chunk.length > 5)
+        .join(" ");
+
+      if (readable.length > 30) {
+        console.info(`📄 Extracted ${readable.length} chars from .doc (chunk parsing)`);
+        return readable.replace(/\s+/g, " ").trim();
+      }
+
+    } catch (e) {
+      console.warn("Alternative .doc extraction failed:", e.message);
+    }
+    return "";
+  }
+
   async function extractTextFromFile(file) {
     const ext = (file.name.split(".").pop() || "").toLowerCase();
 
@@ -1341,8 +1385,36 @@
         const buf    = await file.arrayBuffer();
         const result = await mammoth.extractRawText({ arrayBuffer: buf });
         const text   = _cleanPrivateUnicode(result.value || "");
+
+        // If mammoth got very little text and it's a .doc file, try alternative extraction
+        if (text.trim().length < 30 && ext === "doc") {
+          console.warn(`⚠️ Old .doc format detected: ${file.name}`);
+          console.warn("💡 Attempting alternative text extraction methods...");
+
+          const altText = await _tryDocTextExtraction(file);
+          if (altText.length > text.length) {
+            console.info(`✓ Alternative extraction succeeded (${altText.length} chars)`);
+            return altText.replace(/(\S)\n(\S)/g, "$1 $2");
+          }
+
+          console.warn("💡 Tip: Convert to .docx or PDF for better parsing accuracy");
+        }
         return text.replace(/(\S)\n(\S)/g, "$1 $2");
-      } catch (e) { return ""; }
+      } catch (e) {
+        if (ext === "doc") {
+          console.warn(`⚠️ Mammoth.js failed on .doc file: ${file.name}`);
+          console.warn("💡 Trying alternative extraction...");
+
+          const altText = await _tryDocTextExtraction(file);
+          if (altText) {
+            console.info(`✓ Alternative extraction succeeded (${altText.length} chars)`);
+            return altText.replace(/(\S)\n(\S)/g, "$1 $2");
+          }
+
+          console.warn("💡 Tip: Old binary .doc format isn't well supported. Convert to .docx or PDF for better results.");
+        }
+        return "";
+      }
     }
 
     if (ext === "txt") {
@@ -1537,6 +1609,34 @@
       );
 
     if (!words.length) return { first: "", last: "" };
+
+    // Handle single long ALL-CAPS word (e.g. "AVULATEJPALREDDY" from old .doc filenames)
+    // Try to split based on common Indian surname patterns
+    if (words.length === 1 && words[0].length > 8 && words[0] === words[0].toUpperCase()) {
+      const word = words[0];
+      const commonSuffixes = [
+        "REDDY", "KUMAR", "RAO", "NAIDU", "GOUD", "NAIR", "MENON", "PILLAI",
+        "SHARMA", "VERMA", "GUPTA", "SINGH", "PATEL", "SHAH", "VARMA",
+        "PRASAD", "MURTHY", "SWAMY", "CHETTY", "SETTY", "RAJU"
+      ];
+
+      for (const suffix of commonSuffixes) {
+        if (word.endsWith(suffix) && word.length > suffix.length + 2) {
+          const firstPart = word.substring(0, word.length - suffix.length);
+          return {
+            first: firstPart.charAt(0) + firstPart.slice(1).toLowerCase(),
+            last: suffix.charAt(0) + suffix.slice(1).toLowerCase()
+          };
+        }
+      }
+
+      // If no common suffix found, split roughly in middle but favor longer first name
+      const mid = Math.ceil(word.length * 0.6);
+      return {
+        first: word.substring(0, mid).charAt(0) + word.substring(0, mid).slice(1).toLowerCase(),
+        last: word.substring(mid).charAt(0) + word.substring(mid).slice(1).toLowerCase()
+      };
+    }
 
     // Take at most the first 3 words — filename fallback is last-resort only,
     // so be conservative rather than risk pulling in job roles or city names
@@ -1840,6 +1940,11 @@ F. If text is garbled, watermarked, or name is unclear → output empty lines.${
 
   async function extractNameWithAI(text, fileName, needEmail = false, needPhone = false) {
     try {
+      const ext = (fileName.split(".").pop() || "").toLowerCase();
+      if (ext === "doc" && text.length < 200) {
+        console.info(`🤖 Attempting AI extraction from partial .doc text (${text.length} chars)...`);
+      }
+
       let masked = text
         .replace(/\b\d{12}\b/g, "[AADHAR]")
         .replace(/\b[A-Z]{5}\d{4}[A-Z]\b/g, "[PAN]");
@@ -1962,6 +2067,7 @@ F. If text is garbled, watermarked, or name is unclear → output empty lines.${
     }
 
     // 2. JS fallback: pdf.js text extraction + AI → rule-based
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
     const text  = await extractTextFromFile(file);
     let email = extractEmail(text);
     let phone = extractPhone(text);
@@ -1969,7 +2075,21 @@ F. If text is garbled, watermarked, or name is unclear → output empty lines.${
     const needPhone = !isValidPhone(phone);
     let first = "", last = "";
 
-    if (text.trim().length > 30) {
+    // Log extraction status for .doc files
+    if (ext === "doc") {
+      if (text.trim().length > 100) {
+        console.info(`✓ Successfully extracted ${text.trim().length} chars from .doc file`);
+      } else if (text.trim().length > 0) {
+        console.info(`ℹ️ Partial extraction from .doc file (${text.trim().length} chars) - AI may still extract email/phone`);
+      } else {
+        console.warn(`⚠️ Could not extract text from .doc file (0 chars) - will use filename fallback`);
+      }
+    }
+
+    // For .doc files, try AI extraction even with very little text (AI can handle messy/partial text)
+    const minTextLength = ext === "doc" ? 10 : 30;
+
+    if (text.trim().length > minTextLength) {
       const aiResult = await extractNameWithAI(text, file.name, needEmail, needPhone);
       if (aiResult) {
         if (aiResult.first) {
@@ -2022,8 +2142,19 @@ F. If text is garbled, watermarked, or name is unclear → output empty lines.${
 
     // Filename fallback: last resort when all AI and rule-based extraction fails
     if (!first) {
-      const fnResult = _extractNameFromFilename(file.name);
-      if (fnResult.first) { first = fnResult.first; last = fnResult.last; }
+      const ext = (file.name.split(".").pop() || "").toLowerCase();
+      console.warn(`⚠️ Using filename fallback for: ${file.name}`);
+      if (ext === "doc") {
+        console.warn("💡 Old .doc format detected. Consider converting to .docx or PDF for better parsing.");
+      }
+      const fnResult = nameFromFilename(file.name);
+      if (fnResult.first) {
+        first = fnResult.first;
+        last = fnResult.last;
+        console.info(`📁 Extracted from filename: "${first}" "${last}"`);
+      } else {
+        console.error(`❌ Could not extract name from filename: ${file.name}`);
+      }
     }
 
     return { first_name: first, last_name: last, email, phone };
@@ -2566,7 +2697,9 @@ F. If text is garbled, watermarked, or name is unclear → output empty lines.${
   async function runParse(targetRows) {
     if (!targetRows || !targetRows.length) return;
     setStatus("Parsing…"); showSpin();
-    let ok = 0, failed = 0;
+    let ok = 0, failed = 0, docCount = 0;
+    const incompleteDocFiles = [];
+
     for (const row of targetRows) {
       row.status = "parsing"; refreshRowStatus(row);
       try {
@@ -2575,6 +2708,16 @@ F. If text is garbled, watermarked, or name is unclear → output empty lines.${
         if (!row.last  && data.last_name)  row.last  = data.last_name;
         if (!row.email && data.email) row.email = data.email;
         if (!row.phone && data.phone) row.phone = data.phone;
+
+        // Check if .doc file has incomplete data
+        const ext = (row.file.name.split(".").pop() || "").toLowerCase();
+        if (ext === "doc") {
+          docCount++;
+          if (!row.email || !row.phone) {
+            incompleteDocFiles.push(row.file.name);
+          }
+        }
+
         row.status = "done"; ok++;
       } catch (e) {
         row.status = "error"; failed++;
@@ -2583,8 +2726,19 @@ F. If text is garbled, watermarked, or name is unclear → output empty lines.${
       refreshRowStatus(row);
     }
     hideSpin(); setStatus("");
-    if (failed) toast(`Parsed ${ok} · Failed ${failed} — check console for details`, "err", 5000);
-    else toast(`Parsed ${ok} resume(s)`, "ok");
+
+    if (failed) {
+      toast(`Parsed ${ok} · Failed ${failed} — check console for details`, "err", 5000);
+    } else if (incompleteDocFiles.length > 0) {
+      toast(
+        `✓ Parsed ${ok} resume(s). ⚠️ ${incompleteDocFiles.length} .doc file(s) had incomplete data. ` +
+        `Convert to .docx or PDF for full extraction.`,
+        "info",
+        8000
+      );
+    } else {
+      toast(`Parsed ${ok} resume(s)`, "ok");
+    }
   }
 
   parseBtn.addEventListener("click", async () => {
