@@ -13,3 +13,5 @@ numpy==1.26.4
 spacy==3.7.4
 thinc==8.2.5
 https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.1/en_core_web_sm-3.7.1-py3-none-any.whl
+flask>=2.3.0
+flask-cors>=4.0.0
