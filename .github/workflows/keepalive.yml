@@ -1,0 +1,23 @@
+name: Keep Alive
+
+# GitHub disables scheduled workflows after 60 days without repository activity.
+# This pushes an empty commit monthly so "Resume Form Submitted" is never disabled.
+on:
+  schedule:
+    - cron: '0 0 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Push empty commit
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keep-alive"
+          git push
